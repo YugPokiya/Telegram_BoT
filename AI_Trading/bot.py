@@ -11,7 +11,7 @@ from aiogram.types import KeyboardButton, ReplyKeyboardMarkup
 from engine.physics_ann import Candle, METAL_SETTINGS, PhysicsANNForecaster, SUPPORTED_TIMEFRAMES
 from engine.risk_manager import get_trade_details
 
-BOT_TOKEN = os.getenv("BOT_TOKEN", "8586643618:AAHXVBIGXWShiIaHPsRfz1YNMDcOZfNeins")
+BOT_TOKEN = os.getenv("BOT_TOKEN", "")
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher()
 
