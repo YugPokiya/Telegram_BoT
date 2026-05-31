@@ -6,21 +6,21 @@ import random
 import time
 from contextlib import asynccontextmanager
 from datetime import datetime
+
 from zoneinfo import ZoneInfo
 from urllib.parse import urlencode
 from urllib.request import urlopen
-
 from aiogram import Bot, Dispatcher, F, types
 from aiogram.filters import Command
 from aiogram.types import KeyboardButton, ReplyKeyboardMarkup
 from fastapi import FastAPI
 
-from engine.keras_forecaster import (
+from engine.physics_ann import (
     Candle,
-    KerasFiveMinuteForecaster,
     METAL_SETTINGS,
-    SOURCE_TIMEFRAME,
+    PhysicsANNForecaster,
     SUPPORTED_METALS,
+    SUPPORTED_TIMEFRAMES,
 )
 
 # --- CONFIG ---
@@ -28,7 +28,6 @@ BOT_TOKEN = os.getenv("BOT_TOKEN", "8586643618:AAHXVBIGXWShiIaHPsRfz1YNMDcOZfNei
 REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379")
 SIGNAL_SCAN_SECONDS = int(os.getenv("SIGNAL_SCAN_SECONDS", "60"))
 SUBSCRIBER_KEY = "telegram:metal_signal_subscribers"
-LATEST_RANGE = os.getenv("FIVE_MINUTE_CANDLE_RANGE", "1d")
 
 SYMBOL_ALIASES = {
     "GOLD": "XAUUSD",
@@ -37,6 +36,8 @@ SYMBOL_ALIASES = {
     "XAGUSD": "XAGUSD",
 }
 YAHOO_SYMBOLS = {"XAUUSD": "GC=F", "XAGUSD": "SI=F"}
+YAHOO_INTERVALS = {"5m": "5m", "15m": "15m", "1h": "60m"}
+YAHOO_RANGES = {"5m": "5d", "15m": "5d", "1h": "1mo"}
 
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher()
@@ -75,22 +76,24 @@ def metal_keyboard():
     )
 
 
-# --- 2. CURRENT 5-MINUTE CANDLE DATA + KERAS MODEL ENGINE ---
-def _synthetic_five_minute_candles(symbol: str, count: int = 90) -> list[Candle]:
-    """Generate fallback 5m candles only when the live data provider is unavailable."""
+# --- 2. CANDLE DATA + WORKER ENGINE ---
+def _synthetic_candles(symbol: str, timeframe: str, count: int = 80) -> list[Candle]:
+    """Generate realistic fallback candles when the data provider is unavailable."""
     base_price = METAL_SETTINGS[symbol]["fallback_price"]
+    minute_step = {"5m": 5, "15m": 15, "1h": 60}[timeframe]
     volatility = 1.2 if symbol == "XAUUSD" else 0.035
-    price = base_price * (1 + random.uniform(-0.005, 0.005))
-    timestamp = time.time() - (count * 300)
+    price = base_price * (1 + random.uniform(-0.01, 0.01))
     candles: list[Candle] = []
+    timestamp = time.time() - (count * minute_step * 60)
 
     for index in range(count):
         open_price = price
-        close = max(open_price + random.uniform(-volatility, volatility), METAL_SETTINGS[symbol]["min_tick"])
+        drift = random.uniform(-volatility, volatility)
+        close = max(open_price + drift, METAL_SETTINGS[symbol]["min_tick"])
         wick = abs(random.uniform(0.1, volatility))
         candles.append(
             Candle(
-                timestamp=timestamp + (index * 300),
+                timestamp=timestamp + (index * minute_step * 60),
                 open=open_price,
                 high=max(open_price, close) + wick,
                 low=min(open_price, close) - wick,
@@ -102,21 +105,21 @@ def _synthetic_five_minute_candles(symbol: str, count: int = 90) -> list[Candle]
     return candles
 
 
-def fetch_latest_five_minute_candles(symbol: str) -> list[Candle]:
-    """Fetch only the latest 5-minute candle window, not months/year of history."""
+def fetch_yahoo_candles(symbol: str, timeframe: str) -> list[Candle]:
+    """Fetch gold/silver futures candles from Yahoo's public chart endpoint."""
     yahoo_symbol = YAHOO_SYMBOLS[symbol]
     url = f"https://query1.finance.yahoo.com/v8/finance/chart/{yahoo_symbol}"
     params = {
-        "range": LATEST_RANGE,
-        "interval": SOURCE_TIMEFRAME,
+        "range": YAHOO_RANGES[timeframe],
+        "interval": YAHOO_INTERVALS[timeframe],
         "includePrePost": "true",
     }
     with urlopen(f"{url}?{urlencode(params)}", timeout=8) as response:
         payload = json.loads(response.read().decode("utf-8"))["chart"]["result"][0]
-
     timestamps = payload.get("timestamp") or []
     quote = payload["indicators"]["quote"][0]
     candles: list[Candle] = []
+
     for ts, open_price, high, low, close, volume in zip(
         timestamps,
         quote.get("open") or [],
@@ -137,26 +140,21 @@ def fetch_latest_five_minute_candles(symbol: str) -> list[Candle]:
                 volume=float(volume or 0),
             )
         )
-    if not candles:
-        raise ValueError(f"No current 5-minute candles returned for {symbol}")
-    return candles
+    if len(candles) < 20:
+        raise ValueError(f"Yahoo returned only {len(candles)} candles for {symbol} {timeframe}")
+    return candles[-120:]
 
 
-def current_five_minute_candles(symbol: str) -> list[Candle]:
+def candles_for_symbol(symbol: str, timeframe: str) -> list[Candle]:
     try:
-        return fetch_latest_five_minute_candles(symbol)
+        return fetch_yahoo_candles(symbol, timeframe)
     except Exception:
-        return _synthetic_five_minute_candles(symbol)
-
-
-def forecast_current_signal(symbol: str, forecaster: KerasFiveMinuteForecaster | None = None) -> dict:
-    model = forecaster or KerasFiveMinuteForecaster()
-    return model.forecast(symbol, current_five_minute_candles(symbol)).__dict__
+        return _synthetic_candles(symbol, timeframe)
 
 
 def analyze_pairs(pairs, queue):
-    """Sync worker that forecasts the current 5m Gold/Silver candle with model.keras."""
-    forecaster = KerasFiveMinuteForecaster()
+    """Sync worker that forecasts Gold/Silver on 5m, 15m, and 1h candles."""
+    forecaster = PhysicsANNForecaster()
     import redis as sync_redis
 
     try:
@@ -170,21 +168,22 @@ def analyze_pairs(pairs, queue):
                 if not is_market_open(symbol):
                     continue
 
-                try:
-                    payload = forecast_current_signal(symbol, forecaster)
-                except Exception as exc:
+                forecasts = []
+                for timeframe in SUPPORTED_TIMEFRAMES:
+                    forecast = forecaster.forecast(symbol, timeframe, candles_for_symbol(symbol, timeframe))
+                    payload = forecast.__dict__
+                    forecasts.append(payload)
                     if r:
-                        r.set(f"latest_signal_error:{symbol}", str(exc), ex=SIGNAL_SCAN_SECONDS * 3)
-                    continue
+                        r.set(f"latest_signal:{symbol}:{timeframe}", json.dumps(payload), ex=SIGNAL_SCAN_SECONDS * 3)
+                        r.set(f"live_price:{symbol}", forecast.entry, ex=SIGNAL_SCAN_SECONDS * 3)
+
+                    # Broadcast only actionable, non-duplicate signals.
+                    duplicate_key = f"broadcasted_signal:{symbol}:{timeframe}:{forecast.action}:{forecast.entry}"
+                    if forecast.action != "HOLD" and (not r or r.set(duplicate_key, "1", ex=900, nx=True)):
+                        queue.put(payload)
 
                 if r:
-                    r.set(f"latest_signal:{symbol}:5m", json.dumps(payload), ex=SIGNAL_SCAN_SECONDS * 3)
-                    r.set(f"latest_signal_pack:{symbol}", json.dumps([payload]), ex=SIGNAL_SCAN_SECONDS * 3)
-                    r.set(f"live_price:{symbol}", payload["entry"], ex=SIGNAL_SCAN_SECONDS * 3)
-
-                duplicate_key = f"broadcasted_signal:{symbol}:5m:{payload['action']}:{payload['entry']}"
-                if payload["action"] != "HOLD" and (not r or r.set(duplicate_key, "1", ex=900, nx=True)):
-                    queue.put(payload)
+                    r.set(f"latest_signal_pack:{symbol}", json.dumps(forecasts), ex=SIGNAL_SCAN_SECONDS * 3)
             time.sleep(SIGNAL_SCAN_SECONDS)
         except Exception:
             time.sleep(10)
@@ -194,7 +193,7 @@ def format_forecast(signal: dict) -> str:
     name = METAL_SETTINGS[signal["symbol"]]["name"]
     action_icon = {"BUY": "🟢", "SELL": "🔴", "HOLD": "🟡"}.get(signal["action"], "⚪")
     return (
-        f"{action_icon} **{name} {signal['symbol']} | Current 5m Forecast**\n"
+        f"{action_icon} **{name} {signal['symbol']} | {signal['timeframe']} Forecast**\n"
         f"📌 Action: **{signal['action']}** ({signal['confidence']}% confidence)\n"
         f"💰 Entry: `{signal['entry']}`\n"
         f"🛑 SL: `{signal['stop_loss']}` | ✅ TP: `{signal['take_profit']}`\n"
@@ -211,14 +210,11 @@ async def read_signal_pack(symbol: str) -> list[dict]:
     except Exception:
         pass
 
-    return [await asyncio.to_thread(forecast_current_signal, symbol)]
-
-
-async def read_signal_error(symbol: str) -> str | None:
-    try:
-        return await bot.app_state_redis.get(f"latest_signal_error:{symbol}")
-    except Exception:
-        return None
+    forecaster = PhysicsANNForecaster()
+    return [
+        forecaster.forecast(symbol, timeframe, candles_for_symbol(symbol, timeframe)).__dict__
+        for timeframe in SUPPORTED_TIMEFRAMES
+    ]
 
 
 async def broadcast_signal(signal: dict):
@@ -230,7 +226,7 @@ async def broadcast_signal(signal: dict):
     if not subscribers:
         return
 
-    text = "🚨 **Automated Current 5m Metal Signal**\n\n" + format_forecast(signal)
+    text = "🚨 **Automated Metal Signal**\n\n" + format_forecast(signal)
     for chat_id in subscribers:
         try:
             await bot.send_message(chat_id=int(chat_id), text=text, parse_mode="Markdown")
@@ -248,8 +244,8 @@ async def signal_queue_loop():
 @dp.message(Command("start"))
 async def start(m: types.Message):
     await m.answer(
-        "📊 **Keras Metal Signals Online**\n\n"
-        "Choose **GOLD** or **SILVER** to run your `model.keras` on the current 5-minute candle data. "
+        "📊 **Physics ANN Metal Signals Online**\n\n"
+        "Choose **GOLD** or **SILVER** for 5m, 15m, and 1h forecasts. "
         "Use /subscribe_metals to receive automated alerts.",
         reply_markup=metal_keyboard(),
         parse_mode="Markdown",
@@ -260,7 +256,7 @@ async def start(m: types.Message):
 async def subscribe_metals(message: types.Message):
     await bot.app_state_redis.sadd(SUBSCRIBER_KEY, str(message.chat.id))
     await message.answer(
-        "✅ You are subscribed to automated Gold/Silver signals from model.keras on current 5m data.",
+        "✅ You are subscribed to automated Gold/Silver signals for 5m, 15m, and 1h candles.",
         reply_markup=metal_keyboard(),
     )
 
@@ -283,21 +279,10 @@ async def handle_signals(message: types.Message):
         )
         return
 
-    try:
-        forecasts = await read_signal_pack(symbol)
-    except Exception as exc:
-        cached_error = await read_signal_error(symbol)
-        await message.answer(
-            "⚠️ **Model forecast unavailable**\n\n"
-            f"Reason: `{cached_error or exc}`\n\n"
-            "Place your `model.keras`/`mode.keras` in the project root or set `KERAS_MODEL_PATH`, then restart the bot.",
-            parse_mode="Markdown",
-        )
-        return
-
+    forecasts = await read_signal_pack(symbol)
     forecast_text = "\n\n".join(format_forecast(forecast) for forecast in forecasts)
     await message.answer(
-        f"🎯 **Latest {METAL_SETTINGS[symbol]['name']} 5m Prediction**\n\n{forecast_text}",
+        f"🎯 **Latest {METAL_SETTINGS[symbol]['name']} Predictions**\n\n{forecast_text}",
         parse_mode="Markdown",
     )
 
@@ -305,7 +290,7 @@ async def handle_signals(message: types.Message):
 # --- 4. LIFESPAN ---
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    print("🚀 INITIALIZING KERAS 5M METALS SYSTEM...")
+    print("🚀 INITIALIZING PHYSICS ANN METALS SYSTEM...")
     import redis.asyncio as aioredis
 
     r = aioredis.from_url(REDIS_URL, decode_responses=True)
